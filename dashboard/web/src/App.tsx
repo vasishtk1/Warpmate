@@ -214,20 +214,6 @@ export default function App() {
           </div>
         </div>
         <div className="flex items-center gap-2 text-xs">
-          {status && (
-            <>
-              <span className={`rounded-full px-2.5 py-1 ${status.network === "trained" ? "bg-emerald-400/15 text-emerald-300" : "bg-amber-400/15 text-amber-300"}`}>
-                network: {status.network}
-              </span>
-              {status.backend && status.backend !== "placeholder" && (
-                <span className="rounded-full bg-ink-800 px-2.5 py-1 text-ink-300"
-                      title={status.backend === "cuda" ? "Warpmate's own CUDA kernels" : "PyTorch on the CPU (no NVIDIA GPU here)"}>
-                  runs on: {status.backend === "cuda" ? "CUDA" : "PyTorch (CPU)"}
-                </span>
-              )}
-              <span className="rounded-full bg-ink-800 px-2.5 py-1 text-ink-300">{status.tables.length} tables loaded</span>
-            </>
-          )}
           {tab === "board" && (
             <button onClick={() => setOrientation((o) => (o === "w" ? "b" : "w"))} className="btn">Flip board</button>
           )}
