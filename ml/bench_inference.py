@@ -34,6 +34,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import copy
 import io
 import json
 import sys
@@ -141,8 +142,8 @@ class SparseModule(nn.Module):
         super().__init__()
         first, second, third = [m for m in model.layers if isinstance(m, nn.Linear)]
         w1t = first.weight.detach().t()                                # 769 x 256
-        self.table = nn.Parameter(torch.cat([w1t, torch.zeros(1, w1t.shape[1],
-                                                             device=w1t.device)]),
+        self.table = nn.Parameter(torch.cat([w1t, torch.zeros(1, w1t.shape[1], device=w1t.device,
+                                                             dtype=w1t.dtype)]),
                                   requires_grad=False)                # 770 x 256
         self.stm_row = nn.Parameter(w1t[768].clone(), requires_grad=False)
         self.b1 = nn.Parameter(first.bias.detach().clone(), requires_grad=False)
@@ -151,7 +152,8 @@ class SparseModule(nn.Module):
     def forward(self, codes, white):
         h1 = torch.relu(self.table[codes].sum(1) + white * self.stm_row + self.b1)
         h2 = torch.relu(self.second(h1))
-        return torch.softmax(self.third(h2), 1)
+        # Softmax in 32-bit, so every method writes 32-bit probabilities.
+        return torch.softmax(self.third(h2).float(), 1)
 
 
 class DenseModule(nn.Module):
@@ -160,7 +162,7 @@ class DenseModule(nn.Module):
         self.model = model
 
     def forward(self, x):
-        return torch.softmax(self.model(x), 1)
+        return torch.softmax(self.model(x).float(), 1)
 
 
 def onnx_bytes(module, args, names, dynamic) -> bytes:
@@ -180,17 +182,25 @@ class TrtRunner:
     def __init__(self, trt, onnx: bytes, inputs: dict, fp16: bool):
         logger = trt.Logger(trt.Logger.ERROR)
         builder = trt.Builder(logger)
+        major = int(trt.__version__.split(".")[0])
+        creation = trt.NetworkDefinitionCreationFlag
         flags = 0
-        if hasattr(trt.NetworkDefinitionCreationFlag, "EXPLICIT_BATCH") and \
-                int(trt.__version__.split(".")[0]) < 10:
-            flags = 1 << int(trt.NetworkDefinitionCreationFlag.EXPLICIT_BATCH)
+        if hasattr(creation, "EXPLICIT_BATCH") and major < 10:
+            flags |= 1 << int(creation.EXPLICIT_BATCH)
+        # 16-bit: the ONNX model itself is 16-bit (see make_trt). Newer
+        # TensorRT takes precision from the model's types ("strongly typed";
+        # TensorRT 11 no longer has the FP16 builder flag). Older versions
+        # need the FP16 flag to allow 16-bit layers.
+        strongly_typed = fp16 and hasattr(creation, "STRONGLY_TYPED")
+        if strongly_typed:
+            flags |= 1 << int(creation.STRONGLY_TYPED)
         network = builder.create_network(flags)
         parser = trt.OnnxParser(network, logger)
         if not parser.parse(onnx):
             raise RuntimeError("; ".join(str(parser.get_error(i)) for i in range(parser.num_errors)))
         config = builder.create_builder_config()
         config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 1 << 30)
-        if fp16:
+        if fp16 and not strongly_typed and hasattr(trt.BuilderFlag, "FP16"):
             config.set_flag(trt.BuilderFlag.FP16)
         profile = builder.create_optimization_profile()
         for name, t in inputs.items():
@@ -217,20 +227,28 @@ class TrtRunner:
 
 
 def make_trt(trt, model, kind: str, fp16: bool, codes, stm):
-    """TensorRT method. The input preparation runs in PyTorch inside fn()."""
+    """TensorRT method. The input preparation runs in PyTorch inside fn().
+
+    The example inputs given to the ONNX export are filled with real boards:
+    the export runs the model once, and leftover memory in an empty int32
+    tensor would be out-of-range row numbers for the gather (a device-side
+    assert, which breaks the whole CUDA context)."""
     n = len(codes)
+    dtype = torch.float16 if fp16 else torch.float32
+    # A copy, so converting it to 16 bits never touches the shared model.
+    net = copy.deepcopy(model).to(dtype)
     if kind == "dense":
-        x = torch.empty((n, N_INPUTS), device="cuda")
-        runner = TrtRunner(trt, onnx_bytes(DenseModule(model), (x,), ["x"], False),
+        x = features(codes, stm).to(dtype).contiguous()
+        runner = TrtRunner(trt, onnx_bytes(DenseModule(net), (x,), ["x"], False),
                            {"x": x}, fp16)
 
         def fn():
             x.copy_(features(codes, stm))
             return runner.run()
     else:
-        c32 = torch.empty(codes.shape, device="cuda", dtype=torch.int32)
-        white = torch.empty((n, 1), device="cuda")
-        runner = TrtRunner(trt, onnx_bytes(SparseModule(model), (c32, white),
+        c32 = codes.to(torch.int32).contiguous()
+        white = (stm == 0).to(dtype).unsqueeze(1).contiguous()
+        runner = TrtRunner(trt, onnx_bytes(SparseModule(net), (c32, white),
                                            ["codes", "white"], False),
                            {"codes": c32, "white": white}, fp16)
 
@@ -347,7 +365,12 @@ def main() -> int:
                 graph = time_graph(fn, args.seconds)
             except Exception as e:  # noqa: BLE001 - one broken method shouldn't stop the run
                 print(f"  {name:16} failed: {str(e).splitlines()[0][:120]}")
-                torch.cuda.synchronize()
+                try:
+                    torch.cuda.synchronize()
+                except Exception:  # noqa: BLE001 - the GPU context is broken
+                    print("  The GPU can't continue after that error; saving what was measured.")
+                    save(args.out, info)
+                    return 1
                 continue
             rows[name] = {"eager_ms": eager, "graph_ms": graph, "max_prob_diff": diff,
                           "setup_s": time.time() - start}
@@ -359,20 +382,30 @@ def main() -> int:
             print(f"  {name:16} {r['eager_ms'] * 1000:10.1f} {g} {batch / best * 1000:17,.0f} "
                   f"{speed} {r['max_prob_diff']:9.1e}")
         info["batches"][str(batch)] = rows
+        save(args.out, info)  # after every batch size, so a later failure loses nothing
 
     print("\n'vs pytorch' compares eager times (both called from Python). 'max diff' is the "
           "largest probability difference from 32-bit PyTorch.")
 
     if args.profile:
         for batch in (32, max(args.batches)):
-            text = profile(engine, model, all_codes, all_stm, batch)
+            try:
+                text = profile(engine, model, all_codes, all_stm, batch)
+            except Exception as e:  # noqa: BLE001 - the timings above are already saved
+                print(f"\nProfile at batch {batch:,} failed: {str(e).splitlines()[0][:120]}")
+                continue
             print(text)
             info.setdefault("profile", {})[str(batch)] = text
 
+    save(args.out, info)
     if args.out:
-        args.out.write_text(json.dumps(info, indent=2))
         print(f"\nSaved {args.out}")
     return 0
+
+
+def save(path: Path | None, info: dict) -> None:
+    if path:
+        path.write_text(json.dumps(info, indent=2))
 
 
 if __name__ == "__main__":

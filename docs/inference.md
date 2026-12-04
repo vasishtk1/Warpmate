@@ -2,7 +2,7 @@
 
 Warpmate runs its trained network ([network.md](network.md)) with its own CUDA kernels instead of PyTorch. The code is in `src/inference/`. One Colab notebook ([`notebooks/phase4_inference.ipynb`](../notebooks/phase4_inference.ipynb)) builds it, checks it against PyTorch, and benchmarks it against PyTorch, `torch.compile` and TensorRT.
 
-> **Status:** the code and checks are written. Correctness and speed results will be filled in from the Colab run; no numbers are published here until they are measured.
+> **Status:** correctness is measured (below, on a Tesla T4). Speed results will be filled in from the benchmark run; no speed numbers are published here until they are measured.
 
 ## The network, from the GPU's point of view
 
@@ -70,7 +70,21 @@ The scaling steps use `__fmul_rn` / `__fadd_rn`, which stops the compiler from f
    - **Padding and batch size** (extra padding slots, batches of 1, 7, 9, 31, …) must not change a single bit. A different slot order must stay within 1e-5, since the same numbers are added in a different order.
 3. **Dashboard test:** boards encoded by the dashboard give the same answers through the inference library as through PyTorch.
 
-Results: *pending the Colab run.*
+### Results
+
+On a Tesla T4 (Google Colab), with the Phase 3 network and its 3,093,133 test positions, on which PyTorch scores 98.06%:
+
+| Version | Boards checked | Largest probability difference from PyTorch | Win/draw/loss picks that differ | Accuracy |
+|---|---|---|---|---|
+| `cpu` (C++ reference) | first 300,000 | 1.7 × 10⁻⁶ | 0 | same as PyTorch |
+| `naive` | 3,093,133 | 3.4 × 10⁻⁶ | 0 | 98.06% |
+| `fused` | 3,093,133 | 3.3 × 10⁻⁶ | 0 | 98.06% |
+| `sparse` | 3,093,133 | 3.3 × 10⁻⁶ | 0 | 98.06% |
+| `int8` | 3,093,133 | (8-bit: see below) | 5,087 (0.16%) | 98.05% |
+
+- **32-bit versions:** all pass, with differences 30 times smaller than the 10⁻⁴ allowed and not a single different pick.
+- **8-bit version:** matches the NumPy implementation of the same 8-bit math to 6 × 10⁻⁷. Accuracy drops by **0.006 points** (98.059% → 98.053%), far under the 1-point limit, while the weight file shrinks about 4× (856 KB → 219 KB). The C++ 8-bit reference matches the NumPy one to 5 × 10⁻⁷ on its 300,000 boards.
+- **Padding, batch size and slot order:** all pass.
 
 ## Benchmark method
 
