@@ -7,8 +7,6 @@ Warpmate is a GPU pipeline built around small chess endgames:
 3. **Run** the network with custom CUDA inference kernels, benchmarked against PyTorch and TensorRT.
 4. **Play** on a two-player dashboard: two people share one board while live win/draw/loss bars update after every move, next to the perfect answer.
 
-> **Status:** early development. Features marked *planned* are not built yet.
-
 ## How it works
 
 ### Solving endgames (retrograde analysis)
@@ -37,19 +35,18 @@ flowchart LR
 
 ## Features
 
-- **CPU solver** in C++ (multithreaded), the reference the GPU is checked against. First case, king + rook vs king: solves all 524,288 positions and finds the known 16-move longest mate *(done)*
-- **General solver** for any endgame of up to 4 pieces (all piece types, pawns and promotion), with linked tables for captures and promotions *(done)*
-- **Probe tool** that looks up any position and prints the result, every move's outcome, and the line of perfect play *(done)*
-- **CUDA solver** (one GPU thread per position): produces tables byte-for-byte identical to the CPU's *(done)*
-- **4-piece endgames on the GPU**: KQvKR, KRvKR, KRvKB, KRvKN and KRvKP (33.5 million positions each), including the known 35-move longest mate in KQvKR *(done)*
-- **Frontier solver**: instead of re-checking every position every round, walks backward (un-moves) from newly solved positions and checks only what can change. 2.7× to 6.1× faster on the GPU, all five 4-piece endgames in 4.2 s instead of 15.7 s on a T4, with identical tables. KQvKR is 88× faster on the GPU than on the CPU, both using the frontier algorithm *(done)*
-- **Board-symmetry compression** (4 to 8× smaller tables) *(planned)*
-- **Every 3- and 4-piece endgame** (34 tables; all but KPvKP, which needs en passant) solved on the GPU *(done)*
-- **Verified against Syzygy**: all 1,945,584 legal positions of the 3-piece endgames, and random samples totalling 4,358,127 legal positions across all 34 tables, match the official tablebases with 0 mismatches *(done)*
-- **Neural network** (769 → 256 → 64 → 3, 213,763 weights) trained on 27.9 million solver-labelled positions: **98.06%** win/draw/loss accuracy on 3.09 million held-out positions (baseline 35.97%), and its favourite move keeps the best result in 99.18% of positions. On 5-piece endgames it never saw, it ranges from 87.6% (KQRvKR) to worse than guessing "draw" (KRBvKR, KRNvKR) ([details](docs/network.md)) *(done)*
-- **Custom CUDA inference** (`src/inference/`): four kernel versions, from one kernel per layer to the whole network in a single kernel with a sparse first layer (adding up the weight rows of the 3 to 6 pieces on the board instead of multiplying 769 inputs) and 8-bit weights with `__dp4a`. On a T4, the sparse kernel is **15.7× faster than PyTorch** at batch 32 (one position's legal moves) and 6.0× at 65,536, and the fastest version beats TensorRT's fastest engine at every batch size from 1 to 65,536. Checked on all 3,093,133 test positions: the 32-bit versions match PyTorch to within 3.4 × 10⁻⁶ with identical win/draw/loss picks, and 8-bit costs 0.006 points of accuracy for 4× smaller weights ([details](docs/inference.md)) *(done)*
+- **CPU solver** in C++ (multithreaded), the reference the GPU is checked against. First case, king + rook vs king: solves all 524,288 positions and finds the known 16-move longest mate
+- **General solver** for any endgame of up to 4 pieces (all piece types, pawns and promotion), with linked tables for captures and promotions
+- **Probe tool** that looks up any position and prints the result, every move's outcome, and the line of perfect play
+- **CUDA solver** (one GPU thread per position): produces tables byte-for-byte identical to the CPU's
+- **4-piece endgames on the GPU**: KQvKR, KRvKR, KRvKB, KRvKN and KRvKP (33.5 million positions each), including the known 35-move longest mate in KQvKR
+- **Frontier solver**: instead of re-checking every position every round, walks backward (un-moves) from newly solved positions and checks only what can change. 2.7× to 6.1× faster on the GPU, all five 4-piece endgames in 4.2 s instead of 15.7 s on a T4, with identical tables. KQvKR is 88× faster on the GPU than on the CPU, both using the frontier algorithm
+- **Every 3- and 4-piece endgame** (34 tables; all but KPvKP, which needs en passant) solved on the GPU
+- **Verified against Syzygy**: all 1,945,584 legal positions of the 3-piece endgames, and random samples totalling 4,358,127 legal positions across all 34 tables, match the official tablebases with 0 mismatches
+- **Neural network** (769 → 256 → 64 → 3, 213,763 weights) trained on 27.9 million solver-labelled positions: **98.06%** win/draw/loss accuracy on 3.09 million held-out positions (baseline 35.97%), and its favourite move keeps the best result in 99.18% of positions. On 5-piece endgames it never saw, it ranges from 87.6% (KQRvKR) to worse than guessing "draw" (KRBvKR, KRNvKR) ([details](docs/network.md))
+- **Custom CUDA inference** (`src/inference/`): four kernel versions, from one kernel per layer to the whole network in a single kernel with a sparse first layer (adding up the weight rows of the 3 to 6 pieces on the board instead of multiplying 769 inputs) and 8-bit weights with `__dp4a`. On a T4, the sparse kernel is **15.7× faster than PyTorch** at batch 32 (one position's legal moves) and 6.0× at 65,536, and the fastest version beats TensorRT's fastest engine at every batch size from 1 to 65,536. Checked on all 3,093,133 test positions: the 32-bit versions match PyTorch to within 3.4 × 10⁻⁶ with identical win/draw/loss picks, and 8-bit costs 0.006 points of accuracy for 4× smaller weights ([details](docs/inference.md))
 - **Two-player dashboard** (React + FastAPI, runs locally): set up any position or play one out with drag-and-drop moves, the network's win/draw/loss bars, the perfect answer, ranked moves, and blunder warnings *(in progress)*
-- **Benchmarks** comparing CPU and GPU, full scan and frontier, with Nsight profiling *(done)*
+- **Benchmarks** comparing CPU and GPU, full scan and frontier, with Nsight profiling
 
 ## Tech stack
 
