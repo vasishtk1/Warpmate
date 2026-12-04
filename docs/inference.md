@@ -2,7 +2,7 @@
 
 Warpmate runs its trained network ([network.md](network.md)) with its own CUDA kernels instead of PyTorch. The code is in `src/inference/`. One Colab notebook ([`notebooks/phase4_inference.ipynb`](../notebooks/phase4_inference.ipynb)) builds it, checks it against PyTorch, and benchmarks it against PyTorch, `torch.compile` and TensorRT.
 
-> **Status:** correctness is measured (below, on a Tesla T4). Speed results will be filled in from the benchmark run; no speed numbers are published here until they are measured.
+> **Status:** done. Correctness and speed are measured on a Tesla T4 (Google Colab), below.
 
 ## The network, from the GPU's point of view
 
@@ -104,7 +104,49 @@ On a Tesla T4 (Google Colab), with the Phase 3 network and its 3,093,133 test po
 - **Output check:** every method's output is compared with 32-bit PyTorch, so nothing is timed that gives wrong answers.
 - **Per-kernel profile:** PyTorch's profiler, which sees every kernel in the process including ours.
 
-Results: *pending the Colab run.*
+### Results
+
+Tesla T4, PyTorch 2.14.1, TensorRT 11.5. Microseconds per batch (lower is better); the fastest method in each column is in bold. Every 32-bit method's output is within 2.2 × 10⁻⁶ of 32-bit PyTorch; the 16-bit and 8-bit methods differ by up to 0.013 and 0.23 respectively, as reduced precision does (the 8-bit accuracy is measured above).
+
+**Eager** (called from Python, what a Python program like the dashboard pays):
+
+| Method | 1 | 32 | 256 | 4,096 | 65,536 |
+|---|---|---|---|---|---|
+| `naive` | 68.0 | 42.6 | 230 | 3,799 | 60,202 |
+| `fused` | 63.6 | 64.8 | 79.2 | 1,060 | 16,851 |
+| `sparse` | **18.7** | 19.8 | 21.9 | 100 | 1,571 |
+| `int8` | 19.0 | **18.9** | **19.8** | **57.0** | **891** |
+| PyTorch | 287 | 310 | 300 | 657 | 9,457 |
+| PyTorch, 16-bit | 308 | 340 | 386 | 354 | 5,192 |
+| `torch.compile` | 444 | 284 | 254 | 696 | 10,053 |
+| TensorRT, dense | 242 | 221 | 218 | 653 | 10,003 |
+| TensorRT, dense, 16-bit | 254 | 212 | 210 | 436 | 5,552 |
+| TensorRT, sparse | 146 | 182 | 155 | 124 | 1,723 |
+| TensorRT, sparse, 16-bit | 104 | 170 | 160 | 120 | 936 |
+
+**CUDA graph** (replayed, close to pure GPU time):
+
+| Method | 1 | 32 | 256 | 4,096 | 65,536 |
+|---|---|---|---|---|---|
+| `naive` | 30.6 | 40.5 | 231 | 3,698 | 60,180 |
+| `fused` | 63.1 | 63.2 | 76.4 | 1,042 | 16,819 |
+| `sparse` | **12.4** | **15.0** | 15.4 | 102 | 1,561 |
+| `int8` | 13.6 | 15.4 | **15.3** | **56.5** | **882** |
+| PyTorch | 25.0 | 39.2 | 64.5 | 657 | 9,457 |
+| PyTorch, 16-bit | 28.8 | 36.8 | 100 | 348 | 5,195 |
+| `torch.compile` | 32.4 | 61.1 | 70.4 | 696 | 10,090 |
+| TensorRT, dense | 42.3 | 49.1 | 65.5 | 658 | 10,109 |
+| TensorRT, dense, 16-bit | 23.0 | 35.9 | 52.1 | 324 | 4,944 |
+| TensorRT, sparse | 13.2 | 23.9 | 26.5 | 123 | 1,714 |
+| TensorRT, sparse, 16-bit | 23.8 | 17.9 | 20.4 | 59.5 | 938 |
+
+What the numbers show:
+
+- **`sparse` is the fastest 32-bit method at every batch size**, in both timings. Compared with PyTorch it is **15.7× faster at batch 32** (eager: 19.8 vs 310 µs) and 6.0× faster at 65,536. In graph mode, without Python overhead, it is 2.6× faster at batch 32 and 6.1× at 65,536.
+- **Our fastest version beats TensorRT's fastest engine at every batch size**, even when TensorRT is given the same sparse trick and 16-bit math. In graph mode the margin is small (1.05× to 1.33×): once TensorRT has the same sparse trick, what remains is the gain from doing everything in one kernel. Called from Python (eager), our single library call is 5× to 9× faster than the TensorRT path at batches up to 256, because TensorRT's Python call and the input conversion it needs cost more than the network itself.
+- **Small batches are all overhead.** At batch 1 to 256, PyTorch takes about 300 µs eager but only 25 to 65 µs as a graph: most of its time is Python and launching 5+ kernels. Our versions launch one kernel (`naive`: five) and stay near 20 µs.
+- **8-bit pays off at large batches:** 1.8× faster than `sparse` at 4,096 and 65,536 (4× less weight data to read), and no faster at small batches, where launch overhead dominates.
+- **`fused` alone is not enough.** Putting the whole network in one kernel but still multiplying all 769 inputs makes it slower than PyTorch at large batches (0.56× at 65,536): cuBLAS does a dense matrix multiply better than our simple loop. It is also slower than `naive` at batch 1, where a single block of 256 threads does all the work for one board. The profile shows where the time goes: in `naive`, the dense layers take 97% of the GPU time. The sparse first layer removes that work, which is what makes `sparse` 10× faster than `fused`.
 
 ## Files
 
